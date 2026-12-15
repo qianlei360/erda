@@ -16,6 +16,7 @@ package instanceinfo
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
@@ -243,6 +244,32 @@ func (i *InstanceInfoImpl) QueryPod(cond QueryPodConditions) (apistructs.PodInfo
 	return data, nil
 }
 
+// minValidFinishedYear rejects Go's zero time and ERDA's legacy 2000-01-01
+// placeholder. Historical ERDA instances in this deployment start in 2019.
+const minValidFinishedYear = 2001
+
+// resolveFinishedAt keeps a valid persisted finish time, and for legacy Dead
+// rows whose finished_at is missing returns updated_at as a read-only fallback.
+// It never modifies the database, so historical rows are not made eligible for
+// the Dead-instance GC accidentally.
+func resolveFinishedAt(instance insinfo.InstanceInfo) *time.Time {
+	if isValidFinishedAt(instance.FinishedAt) {
+		return instance.FinishedAt
+	}
+	if instance.Phase != insinfo.InstancePhaseDead {
+		return nil
+	}
+	if !instance.UpdatedAt.IsZero() && instance.UpdatedAt.Year() >= minValidFinishedYear {
+		updatedAt := instance.UpdatedAt
+		return &updatedAt
+	}
+	return nil
+}
+
+func isValidFinishedAt(finishedAt *time.Time) bool {
+	return finishedAt != nil && !finishedAt.IsZero() && finishedAt.Year() >= minValidFinishedYear
+}
+
 func (i *InstanceInfoImpl) QueryInstance(cond QueryInstanceConditions) (apistructs.InstanceInfoDataList, error) {
 	if cond.IsEmpty() {
 		return nil, fmt.Errorf("QueryInstanceCondition is empty")
@@ -361,7 +388,7 @@ func (i *InstanceInfoImpl) QueryInstance(cond QueryInstanceConditions) (apistruc
 			TaskID:              taskid,
 
 			StartedAt:  instance.StartedAt,
-			FinishedAt: instance.FinishedAt,
+			FinishedAt: resolveFinishedAt(instance),
 		})
 	}
 	return data, nil

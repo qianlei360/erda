@@ -213,10 +213,31 @@ func (c *Client) InstanceWriter() *instanceWriter {
 	return &instanceWriter{db: c.db}
 }
 func (w *instanceWriter) Create(s *InstanceInfo) error {
+	ensureFinishedAt(s)
 	return w.db.Save(s).Error
 }
 func (w *instanceWriter) Update(s InstanceInfo) error {
+	ensureFinishedAt(&s)
 	return w.db.Model(&s).Updates(s).Update("updated_at", time.Now()).Error
+}
+
+// minValidFinishedYear rejects Go's zero time and ERDA's legacy 2000-01-01
+// placeholder. Historical ERDA instances in this deployment start in 2019.
+const minValidFinishedYear = 2001
+
+// ensureFinishedAt guarantees that newly written Dead instances have a usable
+// finished_at. Without it, legacy display code or the GC query cannot tell when
+// a stopped instance ended, and a zero timestamp may be rejected by MySQL.
+func ensureFinishedAt(s *InstanceInfo) {
+	if s == nil || s.Phase != InstancePhaseDead || isValidFinishedAt(s.FinishedAt) {
+		return
+	}
+	now := time.Now()
+	s.FinishedAt = &now
+}
+
+func isValidFinishedAt(finishedAt *time.Time) bool {
+	return finishedAt != nil && !finishedAt.IsZero() && finishedAt.Year() >= minValidFinishedYear
 }
 func (w *instanceWriter) Delete(ids ...uint64) error {
 	const batchSize = 1000

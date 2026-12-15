@@ -22,6 +22,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	orgpb "github.com/erda-project/erda-proto-go/core/org/pb"
 	"github.com/erda-project/erda/apistructs"
@@ -440,7 +441,7 @@ func updatePodAndInstance(dbclient *instanceinfo.Client, podlist *corev1.PodList
 		var (
 			prevContainerID         string
 			prevContainerStartedAt  time.Time
-			prevContainerFinishedAt time.Time
+			prevContainerFinishedAt *time.Time
 			prevMessage             string
 
 			currentContainerID         string
@@ -463,10 +464,7 @@ func updatePodAndInstance(dbclient *instanceinfo.Client, podlist *corev1.PodList
 			if prevContainerStartedAt.Year() < 2000 {
 				prevContainerStartedAt, _ = time.Parse("2006-01", "2000-01")
 			}
-			prevContainerFinishedAt = terminatedContainer.FinishedAt.Time
-			if prevContainerFinishedAt.Year() < 2000 {
-				prevContainerFinishedAt, _ = time.Parse("2006-01", "2000-01")
-			}
+			prevContainerFinishedAt = validFinishedAtPtr(terminatedContainer.FinishedAt.Time)
 			prevMessage = strutil.Join([]string{terminatedContainer.Reason, terminatedContainer.Message}, ", ", true)
 			if len(prevMessage) > 1000 {
 				prevMessage = prevMessage[:1000]
@@ -507,11 +505,7 @@ func updatePodAndInstance(dbclient *instanceinfo.Client, podlist *corev1.PodList
 					currentContainerID = strutil.TrimPrefixes(mainContainer.ContainerID, "docker://")
 				}
 				currentContainerStartedAt = mainContainer.State.Terminated.StartedAt.Time
-				currentContainerFinishedAt = &mainContainer.State.Terminated.FinishedAt.Time
-				if currentContainerFinishedAt.Year() < 2000 {
-					t, _ := time.Parse("2006-01", "2000-01")
-					currentContainerFinishedAt = &t
-				}
+				currentContainerFinishedAt = validFinishedAtPtr(mainContainer.State.Terminated.FinishedAt.Time)
 				currentPhase = instanceinfo.InstancePhaseDead
 				if currentMessage == "" {
 					currentMessage = strutil.Join([]string{currentTerminatedContainer.Reason, currentTerminatedContainer.Message}, ", ", true)
@@ -573,7 +567,7 @@ func updatePodAndInstance(dbclient *instanceinfo.Client, podlist *corev1.PodList
 				ContainerIP:         containerIP,
 				HostIP:              hostIP,
 				StartedAt:           prevContainerStartedAt,
-				FinishedAt:          &prevContainerFinishedAt,
+				FinishedAt:          prevContainerFinishedAt,
 				CpuOrigin:           cpuOrigin,
 				CpuRequest:          cpuRequest,
 				CpuLimit:            cpuLimit,
@@ -593,6 +587,7 @@ func updatePodAndInstance(dbclient *instanceinfo.Client, podlist *corev1.PodList
 			default:
 				for _, ins := range instances {
 					instance.ID = ins.ID
+					preserveExistingFinishedAt(&instance, &ins)
 					if err := w.Update(instance); err != nil {
 						return orgs, err
 					}
@@ -665,9 +660,12 @@ func updatePodAndInstance(dbclient *instanceinfo.Client, podlist *corev1.PodList
 				for _, ins := range instances {
 					instance.ID = ins.ID
 					if delete {
-						instance.FinishedAt = &(pod.ObjectMeta.DeletionTimestamp.Time)
 						instance.Phase = instanceinfo.InstancePhaseDead
+						if finishedAt := deletionFinishedAt(pod.ObjectMeta.DeletionTimestamp); finishedAt != nil {
+							instance.FinishedAt = finishedAt
+						}
 					}
+					preserveExistingFinishedAt(&instance, &ins)
 					if err := w.Update(instance); err != nil {
 						return orgs, err
 					}
@@ -691,6 +689,41 @@ func updatePodAndInstance(dbclient *instanceinfo.Client, podlist *corev1.PodList
 		}
 	}
 	return orgs, nil
+}
+
+// minValidFinishedYear rejects Go's zero time and ERDA's legacy 2000-01-01
+// placeholder. Historical ERDA instances in this deployment start in 2019.
+const minValidFinishedYear = 2001
+
+func deletionFinishedAt(deletionTimestamp *metav1.Time) *time.Time {
+	if deletionTimestamp == nil {
+		return nil
+	}
+	return validFinishedAtPtr(deletionTimestamp.Time)
+}
+
+func validFinishedAtPtr(finishedAt time.Time) *time.Time {
+	if finishedAt.IsZero() || finishedAt.Year() < minValidFinishedYear {
+		return nil
+	}
+	t := finishedAt
+	return &t
+}
+
+func usableFinishedAt(finishedAt *time.Time) bool {
+	return finishedAt != nil && !finishedAt.IsZero() && finishedAt.Year() >= minValidFinishedYear
+}
+
+// preserveExistingFinishedAt keeps a persisted finish time when the Kubernetes
+// status has no timestamp. This prevents repeated Pod syncs from overwriting a
+// stable finished_at with the current time on every pass.
+func preserveExistingFinishedAt(instance, existing *instanceinfo.InstanceInfo) {
+	if instance == nil || instance.Phase != instanceinfo.InstancePhaseDead || usableFinishedAt(instance.FinishedAt) {
+		return
+	}
+	if existing != nil && usableFinishedAt(existing.FinishedAt) {
+		instance.FinishedAt = existing.FinishedAt
+	}
 }
 
 func updatePodOnWatch(bdl *bundle.Bundle, db *instanceinfo.Client, addr string) (func(*corev1.Pod), func(*corev1.Pod)) {
